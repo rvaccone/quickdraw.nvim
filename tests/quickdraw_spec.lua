@@ -214,6 +214,8 @@ end)
 
 test("operator c works with clipboard=unnamedplus", function()
 	local sink = {}
+	local saved_provider = vim.g.clipboard
+	local saved_option = vim.o.clipboard
 	vim.g.clipboard = {
 		name = "spec",
 		copy = {
@@ -233,16 +235,33 @@ test("operator c works with clipboard=unnamedplus", function()
 			end,
 		},
 	}
-	vim.o.clipboard = "unnamedplus"
-	api.nvim_buf_set_lines(0, 0, -1, false, { "foo (bar) baz" })
-	api.nvim_win_set_cursor(0, { 1, 0 })
-	-- v:register picks up a changed clipboard default one command late;
-	-- burn one command so ct) sees "+" like any real session would.
-	feed("0")
-	feed("ct)")
-	vim.o.clipboard = ""
+	local ran, err = pcall(function()
+		vim.o.clipboard = "unnamedplus"
+		api.nvim_buf_set_lines(0, 0, -1, false, { "foo (bar) baz" })
+		api.nvim_win_set_cursor(0, { 1, 0 })
+		-- v:register picks up a changed clipboard default one command
+		-- late; burn one command so ct) sees "+" like any real session.
+		feed("0")
+		feed("ct)")
+	end)
+	vim.g.clipboard = saved_provider
+	vim.o.clipboard = saved_option
+	if not ran then
+		error(err, 0)
+	end
 	eq(fn.getline(1), ") baz", "changed up to the parenthesis with register +")
 	eq(sink["+"], { "foo (bar" }, "the deleted text reached the + register")
+end)
+
+test("counts survive the redispatch exactly once", function()
+	api.nvim_buf_set_lines(0, 0, -1, false, { "a x b x c x d x e" })
+	api.nvim_win_set_cursor(0, { 1, 0 })
+	feed("2dtx")
+	eq(fn.getline(1), "x c x d x e", "2dt reached the second x")
+	api.nvim_buf_set_lines(0, 0, -1, false, { "a x b x c x d x e" })
+	api.nvim_win_set_cursor(0, { 1, 0 })
+	feed("2d2fx")
+	eq(fn.getline(1), " e", "operator and motion counts multiply")
 end)
 
 test("dot repeat replays a c change", function()

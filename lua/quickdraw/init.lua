@@ -344,6 +344,7 @@ end
 ---@param backward boolean
 ---@param char string
 ---@param count integer
+---@param repeating? boolean
 local function op_redispatch(kind, backward, char, count, repeating)
 	-- No reachable target: redispatch nothing and let the caller's <Esc>
 	-- cancel the operator, like a failed native motion.
@@ -470,6 +471,8 @@ function M.setup(opts)
 	})
 
 	vim.keymap.set("o", "<Plug>(quickdraw-op)", function()
+		-- pending_op is never cleared: `.` replays through this mapping
+		-- and needs the cached target again.
 		local op = pending_op
 		if op and M.jump(op.kind, op.backward, op.char, vim.v.count1, op.repeating) then
 			return
