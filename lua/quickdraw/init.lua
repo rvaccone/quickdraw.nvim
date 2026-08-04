@@ -252,17 +252,15 @@ local function adjust_t(l, col, backward, char_len)
 	return nil
 end
 
---- Execute a jump. Cross-line jumps push the jumplist so <C-o> returns;
---- same-line jumps stay native and do not. Forward jumps in
---- operator-pending mode force inclusion, matching native f/t; backward
---- stays exclusive, matching native F/T.
+--- Where a jump would land, or nil when it cannot move. Free of side
+--- effects, so redispatch can ask "will this move?" before committing.
 ---@param kind "f"|"t"
 ---@param backward boolean
 ---@param char string
 ---@param count integer
 ---@param repeating? boolean Repeats of t advance past the adjacent target, like native ;
-function M.jump(kind, backward, char, count, repeating)
-	count = count or 1
+---@return integer|nil lnum, integer|nil col
+local function resolve(kind, backward, char, count, repeating)
 	local l, col = find(char, backward, count)
 	if not l then
 		return
@@ -288,15 +286,44 @@ function M.jump(kind, backward, char, count, repeating)
 			return
 		end
 	end
+	return l, col
+end
 
+--- Execute a jump. Cross-line jumps push the jumplist so <C-o> returns;
+--- same-line jumps stay native and do not. Forward jumps in
+--- operator-pending mode force inclusion, matching native f/t; backward
+--- stays exclusive, matching native F/T.
+---@param kind "f"|"t"
+---@param backward boolean
+---@param char string
+---@param count integer
+---@param repeating? boolean Repeats of t advance past the adjacent target, like native ;
+---@return boolean|nil moved
+function M.jump(kind, backward, char, count, repeating)
+	count = count or 1
+	local l, col = resolve(kind, backward, char, count, repeating)
+	if not l then
+		return
+	end
+
+	local cursor = api.nvim_win_get_cursor(0)
 	local mode = api.nvim_get_mode().mode
+	-- A mapping's motion region is exclusive; native forward f/t are
+	-- inclusive. Plain operators get the o_v toggle, but a user's own v
+	-- (dvf, dvt) already pins it, so land one character short instead.
+	local forced = mode:sub(3)
+	if mode:sub(1, 2) == "no" and not backward then
+		if forced == "" then
+			vim.cmd("normal! v")
+		elseif forced == "v" then
+			local short_l, short_col = adjust_t(l, col, false, #char)
+			if short_l then
+				l, col = short_l, short_col
+			end
+		end
+	end
 	if l ~= cursor[1] and (mode == "n" or mode:sub(1, 2) == "no") then
 		vim.cmd("normal! m'")
-	end
-	-- Forward f/t are inclusive motions; forced motions (dvf, dVf) keep
-	-- the user's explicit override.
-	if mode == "no" and not backward then
-		vim.cmd("normal! v")
 	end
 
 	api.nvim_win_set_cursor(0, { l, col })
@@ -305,23 +332,46 @@ function M.jump(kind, backward, char, count, repeating)
 	if mode == "n" then
 		paint_trail(char)
 	end
+	return true
 end
 
 --- Redo does not record characters consumed by getchar, so a jump taken
 --- directly inside operator-pending mode cannot dot-repeat. Instead the
---- pending operator is allowed to abort and the whole change is re-fed as
---- typed keys through a <Plug> mapping that jumps from cache — typed keys
---- land in the redo register, so `.` replays the entire change natively.
+--- pending operator is cancelled and the whole change is re-fed as typed
+--- keys through a <Plug> mapping that jumps from cache — typed keys land
+--- in the redo register, so `.` replays the entire change natively.
 ---@param kind "f"|"t"
 ---@param backward boolean
 ---@param char string
 ---@param count integer
+---@param repeating? boolean
 local function op_redispatch(kind, backward, char, count, repeating)
+	-- No reachable target: redispatch nothing and let the caller's <Esc>
+	-- cancel the operator, like a failed native motion.
+	if not resolve(kind, backward, char, count, repeating) then
+		return
+	end
 	pending_op = { kind = kind, backward = backward, char = char, repeating = repeating }
 	local mode = api.nvim_get_mode().mode
 	local forced = mode:sub(3)
 	local keys = tostring(count) .. '"' .. vim.v.register .. vim.v.operator .. forced .. PLUG
 	api.nvim_feedkeys(keys, "t", false)
+end
+
+--- Paint the targets, read the target character, clear the paint.
+--- Cancellation and special keys read as nil.
+---@param backward boolean
+---@return string|nil
+local function read_target(backward)
+	M._paint(backward)
+	vim.cmd("redraw")
+
+	local ok, char = pcall(fn.getcharstr)
+	clear()
+	if not ok or char == "" or char == ESC or char == CTRL_C or char:byte(1) == 0x80 then
+		return nil
+	end
+	return char
 end
 
 ---@param kind "f"|"t"
@@ -330,21 +380,28 @@ end
 local function motion(kind, backward)
 	return function()
 		local count = vim.v.count1
-		local operator_pending = api.nvim_get_mode().mode:sub(1, 2) == "no"
-		M._paint(backward)
-		vim.cmd("redraw")
-
-		local ok, char = pcall(fn.getcharstr)
-		clear()
-		if not ok or char == "" or char == ESC or char == CTRL_C or char:byte(1) == 0x80 then
-			return
+		local char = read_target(backward)
+		if char then
+			M.jump(kind, backward, char, count)
 		end
+	end
+end
 
-		if operator_pending then
+--- Operator-pending variant, mapped as expr. The <Esc> it returns
+--- cancels the operator natively: a callback that returns nothing lets
+--- the operator apply over an empty region, and `c` on an empty region
+--- opens insert mode — where the redispatched keys become buffer text.
+---@param kind "f"|"t"
+---@param backward boolean
+---@return fun(): string
+local function op_motion(kind, backward)
+	return function()
+		local count = vim.v.count1
+		local char = read_target(backward)
+		if char then
 			op_redispatch(kind, backward, char, count)
-			return
 		end
-		M.jump(kind, backward, char, count)
+		return ESC
 	end
 end
 
@@ -359,11 +416,23 @@ local function repeat_last(reverse)
 		if reverse then
 			backward = not backward
 		end
-		if api.nvim_get_mode().mode:sub(1, 2) == "no" then
-			op_redispatch(last.kind, backward, last.char, vim.v.count1, true)
-			return
-		end
 		M.jump(last.kind, backward, last.char, vim.v.count1, true)
+	end
+end
+
+--- Operator-pending variant; the <Esc> cancels as in op_motion.
+---@param reverse boolean
+---@return fun(): string
+local function op_repeat_last(reverse)
+	return function()
+		if last then
+			local backward = last.backward
+			if reverse then
+				backward = not backward
+			end
+			op_redispatch(last.kind, backward, last.char, vim.v.count1, true)
+		end
+		return ESC
 	end
 end
 
@@ -402,18 +471,37 @@ function M.setup(opts)
 	})
 
 	vim.keymap.set("o", "<Plug>(quickdraw-op)", function()
-		if pending_op then
-			M.jump(pending_op.kind, pending_op.backward, pending_op.char, vim.v.count1, pending_op.repeating)
+		-- pending_op is never cleared: `.` replays through this mapping
+		-- and needs the cached target again.
+		local op = pending_op
+		if op and M.jump(op.kind, op.backward, op.char, vim.v.count1, op.repeating) then
+			return
 		end
+		-- Only `.` reaches this branch: redispatch pre-checks targets.
+		-- Failing like a native motion means interrupting — the operator
+		-- must abort, and the rest of the redo (recorded insert text)
+		-- must be discarded, not run as normal-mode commands.
+		fn.interrupt()
 	end, { desc = "Quickdraw operator target" })
 
-	local modes = { "n", "x", "o" }
+	local modes = { "n", "x" }
 	vim.keymap.set(modes, "f", motion("f", false), { desc = "Quickdraw f" })
 	vim.keymap.set(modes, "F", motion("f", true), { desc = "Quickdraw F" })
 	vim.keymap.set(modes, "t", motion("t", false), { desc = "Quickdraw t" })
 	vim.keymap.set(modes, "T", motion("t", true), { desc = "Quickdraw T" })
 	vim.keymap.set(modes, ";", repeat_last(false), { desc = "Quickdraw repeat" })
 	vim.keymap.set(modes, ",", repeat_last(true), { desc = "Quickdraw repeat reversed" })
+
+	-- The op callbacks return already-replaced key bytes.
+	local function op_opts(desc)
+		return { expr = true, replace_keycodes = false, desc = desc }
+	end
+	vim.keymap.set("o", "f", op_motion("f", false), op_opts("Quickdraw f"))
+	vim.keymap.set("o", "F", op_motion("f", true), op_opts("Quickdraw F"))
+	vim.keymap.set("o", "t", op_motion("t", false), op_opts("Quickdraw t"))
+	vim.keymap.set("o", "T", op_motion("t", true), op_opts("Quickdraw T"))
+	vim.keymap.set("o", ";", op_repeat_last(false), op_opts("Quickdraw repeat"))
+	vim.keymap.set("o", ",", op_repeat_last(true), op_opts("Quickdraw repeat reversed"))
 
 	-- The trail clears on the first key that is not a repeat.
 	vim.on_key(function(key, typed)
